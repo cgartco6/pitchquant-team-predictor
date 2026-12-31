@@ -1,37 +1,25 @@
 "use client";
 
-import { useState, FormEvent } from "react";
+import { FormEvent, useState } from "react";
 
-interface AnalyzeResponse {
-  matchup: {
-    home: string;
-    away: string;
-    venue: string;
-    surface: string;
-    leagueId: number;
-    season: number;
+type MatchupResult = {
+  homeTeam: string;
+  awayTeam: string;
+  season: number;
+  league: string;
+  sampleSize: number;
+  matchedFixtures: number;
+  lambdaHome: number;
+  lambdaAway: number;
+  probabilities: {
+    homeWin: number;
+    draw: number;
+    awayWin: number;
+    bttsYes: number;
+    bttsNo: number;
   };
-  prediction: {
-    lambdaHome: number;
-    lambdaAway: number;
-    oneXTwo: { home: number; draw: number; away: number };
-    btts: { yes: number; no: number };
-    mostLikelyScore: string;
-  };
-  factors: {
-    homeGfAvg: number;
-    homeGaAvg: number;
-    awayGfAvg: number;
-    awayGaAvg: number;
-    home1hGoalShare: number;
-    away1hGoalShare: number;
-    homeInjuriesLogged: number;
-    awayInjuriesLogged: number;
-    h2hSample: number;
-    h2hHomeWinRate: number | null;
-  };
-  capturedAtUtc: string;
-}
+  note: string;
+};
 
 export default function HomePage() {
   const [homeTeam, setHomeTeam] = useState("");
@@ -39,202 +27,193 @@ export default function HomePage() {
   const [season, setSeason] = useState("2026");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<AnalyzeResponse | null>(null);
+  const [result, setResult] = useState<MatchupResult | null>(null);
 
-  async function handleAnalyze(e: FormEvent) {
+  async function handleSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     setError(null);
     setResult(null);
+
+    const homeTrimmed = homeTeam.trim();
+    const awayTrimmed = awayTeam.trim();
+    const seasonParsed = Number.parseInt(season.trim(), 10);
+
+    if (!homeTrimmed || !awayTrimmed) {
+      setError("Enter both a home team and an away team.");
+      return;
+    }
+    if (!Number.isFinite(seasonParsed)) {
+      setError("Enter a valid 4-digit season year.");
+      return;
+    }
+
     setLoading(true);
     try {
       const res = await fetch("/api/analyze", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ homeTeam, awayTeam, season: Number(season) }),
+        body: JSON.stringify({
+          homeTeam: homeTrimmed,
+          awayTeam: awayTrimmed,
+          season: seasonParsed,
+        }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data.error || "Request failed.");
-      } else {
-        setResult(data);
+
+      const raw = await res.text();
+      let data: Record<string, unknown> = {};
+      try {
+        data = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+      } catch {
+        throw new Error(`Invalid JSON response from server (${res.status}).`);
       }
-    } catch {
-      setError("Network error calling /api/analyze.");
+
+      if (!res.ok) {
+        throw new Error(typeof data.error === "string" ? data.error : `Request failed (${res.status}).`);
+      }
+
+      const probs = (data.probabilities ?? {}) as Record<string, unknown>;
+      setResult({
+        homeTeam: String(data.homeTeam ?? homeTrimmed),
+        awayTeam: String(data.awayTeam ?? awayTrimmed),
+        season: Number(data.season ?? seasonParsed),
+        league: String(data.league ?? "Unknown Competition"),
+        sampleSize: Number(data.sampleSize ?? 0),
+        matchedFixtures: Number(data.matchedFixtures ?? 0),
+        lambdaHome: Number(data.lambdaHome ?? 0),
+        lambdaAway: Number(data.lambdaAway ?? 0),
+        probabilities: {
+          homeWin: Number(probs.homeWin ?? 0),
+          draw: Number(probs.draw ?? 0),
+          awayWin: Number(probs.awayWin ?? 0),
+          bttsYes: Number(probs.bttsYes ?? 0),
+          bttsNo: Number(probs.bttsNo ?? 0),
+        },
+        note: String(data.note ?? ""),
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to analyze matchup.");
     } finally {
       setLoading(false);
     }
   }
 
   return (
-    <main className="container">
-      <h1>PitchQuant</h1>
-      <p className="subtitle">
-        Live API-Football Team-Only Predictor · 1X2 &amp; BTTS Yes/No
-      </p>
+    <main className="min-h-screen bg-[#0b1117] text-slate-100 px-4 py-8 flex flex-col items-center">
+      <div className="w-full max-w-md space-y-6">
+        <header className="space-y-1">
+          <h1 className="text-3xl font-bold tracking-tight">PitchQuant</h1>
+          <p className="text-sm text-slate-400">
+            Live API-Football Team-Only Predictor · 1X2 &amp; BTTS Yes/No
+          </p>
+        </header>
 
-      <form className="card" onSubmit={handleAnalyze}>
-        <div className="grid">
-          <div>
-            <label htmlFor="home">Home Team</label>
+        <form
+          onSubmit={handleSubmit}
+          className="rounded-2xl border border-slate-800 bg-[#101822] p-5 space-y-4"
+        >
+          <div className="space-y-1.5">
+            <label htmlFor="homeTeam" className="block text-xs font-semibold tracking-wider text-slate-400">
+              HOME TEAM
+            </label>
             <input
-              id="home"
-              placeholder="e.g. Arsenal"
+              id="homeTeam"
+              type="text"
               value={homeTeam}
               onChange={(e) => setHomeTeam(e.target.value)}
-              required
+              placeholder="e.g. Arsenal"
+              className="w-full rounded-xl border border-slate-700 bg-[#0b1117] px-3.5 py-3 text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
             />
           </div>
-          <div>
-            <label htmlFor="away">Away Team</label>
+
+          <div className="space-y-1.5">
+            <label htmlFor="awayTeam" className="block text-xs font-semibold tracking-wider text-slate-400">
+              AWAY TEAM
+            </label>
             <input
-              id="away"
-              placeholder="e.g. Chelsea"
+              id="awayTeam"
+              type="text"
               value={awayTeam}
               onChange={(e) => setAwayTeam(e.target.value)}
-              required
+              placeholder="e.g. Chelsea"
+              className="w-full rounded-xl border border-slate-700 bg-[#0b1117] px-3.5 py-3 text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
             />
           </div>
-        </div>
-        <div style={{ marginTop: 12 }}>
-          <label htmlFor="season">Season</label>
-          <input
-            id="season"
-            type="number"
-            value={season}
-            onChange={(e) => setSeason(e.target.value)}
-            required
-          />
-        </div>
-        <button type="submit" disabled={loading}>
-          {loading ? "Fetching Live Data..." : "Analyze Matchup"}
-        </button>
-        {error && <p className="error">{error}</p>}
-      </form>
 
-      {result && (
-        <>
-          <section className="card">
-            <h2 style={{ fontSize: "1.1rem", marginBottom: 4 }}>
-              {result.matchup.home} vs {result.matchup.away}
-            </h2>
-            <p className="subtitle" style={{ marginBottom: 12 }}>
-              {result.matchup.venue} ({result.matchup.surface}) · Projected xG:{" "}
-              <strong>{result.prediction.lambdaHome}</strong> –{" "}
-              <strong>{result.prediction.lambdaAway}</strong> · Most Likely Score:{" "}
-              <strong>{result.prediction.mostLikelyScore}</strong>
-            </p>
+          <div className="space-y-1.5">
+            <label htmlFor="season" className="block text-xs font-semibold tracking-wider text-slate-400">
+              SEASON
+            </label>
+            <input
+              id="season"
+              type="text"
+              inputMode="numeric"
+              value={season}
+              onChange={(e) => setSeason(e.target.value)}
+              placeholder="2026"
+              className="w-full rounded-xl border border-slate-700 bg-[#0b1117] px-3.5 py-3 text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
+            />
+          </div>
 
-            <label>1X2 Win / Draw / Away</label>
-            <div className="bar-wrap">
-              <div
-                style={{
-                  width: `${result.prediction.oneXTwo.home}%`,
-                  background: "var(--accent)",
-                }}
-              />
-              <div
-                style={{
-                  width: `${result.prediction.oneXTwo.draw}%`,
-                  background: "var(--draw)",
-                }}
-              />
-              <div
-                style={{
-                  width: `${result.prediction.oneXTwo.away}%`,
-                  background: "var(--away)",
-                }}
-              />
+          <button
+            type="submit"
+            disabled={loading}
+            className="w-full rounded-xl bg-emerald-500 py-3 text-base font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:opacity-60"
+          >
+            {loading ? "Analyzing..." : "Analyze Matchup"}
+          </button>
+
+          {error ? (
+            <div
+              role="alert"
+              className="rounded-xl border border-rose-500/40 bg-rose-950/50 p-3 text-sm text-rose-200 break-words"
+            >
+              {error}
             </div>
-            <div className="kpi-row">
-              <div className="kpi">
-                <div className="val" style={{ color: "var(--accent)" }}>
-                  {result.prediction.oneXTwo.home}%
-                </div>
-                <div className="lbl">Home (1)</div>
+          ) : null}
+        </form>
+
+        {result ? (
+          <section className="rounded-2xl border border-slate-800 bg-[#101822] p-5 space-y-4">
+            <div>
+              <p className="text-xs uppercase tracking-wider text-emerald-400">{result.league}</p>
+              <h2 className="text-lg font-semibold">
+                {result.homeTeam} vs {result.awayTeam} ({result.season})
+              </h2>
+              <p className="text-xs text-slate-400">
+                Sampled fixtures: {result.sampleSize} · λ Home: {result.lambdaHome} · λ Away: {result.lambdaAway}
+              </p>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2 text-center">
+              <div className="rounded-xl bg-[#0b1117] p-3">
+                <div className="text-xs text-slate-400">1 (Home)</div>
+                <div className="text-lg font-bold text-emerald-400">{result.probabilities.homeWin}%</div>
               </div>
-              <div className="kpi">
-                <div className="val" style={{ color: "var(--draw)" }}>
-                  {result.prediction.oneXTwo.draw}%
-                </div>
-                <div className="lbl">Draw (X)</div>
+              <div className="rounded-xl bg-[#0b1117] p-3">
+                <div className="text-xs text-slate-400">X (Draw)</div>
+                <div className="text-lg font-bold text-slate-200">{result.probabilities.draw}%</div>
               </div>
-              <div className="kpi">
-                <div className="val" style={{ color: "var(--away)" }}>
-                  {result.prediction.oneXTwo.away}%
-                </div>
-                <div className="lbl">Away (2)</div>
+              <div className="rounded-xl bg-[#0b1117] p-3">
+                <div className="text-xs text-slate-400">2 (Away)</div>
+                <div className="text-lg font-bold text-emerald-400">{result.probabilities.awayWin}%</div>
               </div>
             </div>
+
+            <div className="grid grid-cols-2 gap-2 text-center">
+              <div className="rounded-xl bg-[#0b1117] p-3">
+                <div className="text-xs text-slate-400">BTTS Yes</div>
+                <div className="text-base font-semibold">{result.probabilities.bttsYes}%</div>
+              </div>
+              <div className="rounded-xl bg-[#0b1117] p-3">
+                <div className="text-xs text-slate-400">BTTS No</div>
+                <div className="text-base font-semibold">{result.probabilities.bttsNo}%</div>
+              </div>
+            </div>
+
+            <p className="text-xs text-slate-400">{result.note}</p>
           </section>
-
-          <section className="card">
-            <label>BTTS (Both Teams To Score)</label>
-            <div className="kpi-row" style={{ gridTemplateColumns: "1fr 1fr", marginTop: 8 }}>
-              <div className="kpi">
-                <div className="val" style={{ color: "var(--accent)" }}>
-                  {result.prediction.btts.yes}%
-                </div>
-                <div className="lbl">BTTS Yes</div>
-              </div>
-              <div className="kpi">
-                <div className="val" style={{ color: "var(--muted)" }}>
-                  {result.prediction.btts.no}%
-                </div>
-                <div className="lbl">BTTS No</div>
-              </div>
-            </div>
-          </section>
-
-          <section className="card">
-            <label style={{ marginBottom: 8 }}>Live Factor Breakdown</label>
-            <div className="kv-list">
-              <div className="kv">
-                <span>Home GF / GA (home)</span>
-                <strong>
-                  {result.factors.homeGfAvg} / {result.factors.homeGaAvg}
-                </strong>
-              </div>
-              <div className="kv">
-                <span>Away GF / GA (away)</span>
-                <strong>
-                  {result.factors.awayGfAvg} / {result.factors.awayGaAvg}
-                </strong>
-              </div>
-              <div className="kv">
-                <span>Home 1H Goal Share</span>
-                <strong>{result.factors.home1hGoalShare}%</strong>
-              </div>
-              <div className="kv">
-                <span>Away 1H Goal Share</span>
-                <strong>{result.factors.away1hGoalShare}%</strong>
-              </div>
-              <div className="kv">
-                <span>Home Injuries Logged</span>
-                <strong>{result.factors.homeInjuriesLogged}</strong>
-              </div>
-              <div className="kv">
-                <span>Away Injuries Logged</span>
-                <strong>{result.factors.awayInjuriesLogged}</strong>
-              </div>
-              <div className="kv">
-                <span>H2H Sample</span>
-                <strong>{result.factors.h2hSample} matches</strong>
-              </div>
-              <div className="kv">
-                <span>H2H Home Win Rate</span>
-                <strong>
-                  {result.factors.h2hHomeWinRate !== null
-                    ? `${result.factors.h2hHomeWinRate}%`
-                    : "n/a"}
-                </strong>
-              </div>
-            </div>
-            <p className="subtitle" style={{ marginTop: 12, marginBottom: 0 }}>
-              Snapshot locked: {new Date(result.capturedAtUtc).toLocaleString()}
-            </p>
-          </section>
-        </>
-      )}
+        ) : null}
+      </div>
     </main>
   );
 }
