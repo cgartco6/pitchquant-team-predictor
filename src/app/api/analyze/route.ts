@@ -1,192 +1,160 @@
-import { NextResponse } from "next/server";
-import { computeMarkets } from "@/lib/model";
+import { NextRequest, NextResponse } from "next/server";
+import { predictMatch } from "@/lib/model";
 
-interface AnalyzeRequest {
-  homeTeam?: string;
-  awayTeam?: string;
-  season?: number | string;
-}
+const API_BASE = "https://v3.football.api-sports.io";
 
-interface FixtureSample {
-  competition: string;
-  scored: number;
-  conceded: number;
-}
-
-function getApiFootballKey(): string {
-  return (
-    process.env.API_FOOTBALL_KEY?.trim() ||
-    process.env.APISPORTS_KEY?.trim() ||
-    ""
-  );
-}
-
-async function apiFootballFetch<T>(path: string, apiKey: string): Promise<{ ok: boolean; data: T | null; detail?: string }> {
-  if (!apiKey) {
-    return { ok: false, data: null, detail: "Missing API_FOOTBALL_KEY" };
+async function apiGet(path: string, apiKey: string) {
+  const res = await fetch(`${API_BASE}${path}`, {
+    headers: { "x-apisports-key": apiKey },
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    throw new Error(`API-Football ${res.status} on ${path}`);
   }
+  return res.json();
+}
 
+function calcFirstHalfShare(minuteData: Record<string, { total?: number | null }> | undefined): number {
+  if (!minuteData) return 0.45;
+  const firstHalf =
+    (minuteData["0-15"]?.total ?? 0) +
+    (minuteData["16-30"]?.total ?? 0) +
+    (minuteData["31-45"]?.total ?? 0);
+  const secondHalf =
+    (minuteData["46-60"]?.total ?? 0) +
+    (minuteData["61-75"]?.total ?? 0) +
+    (minuteData["76-90"]?.total ?? 0);
+  const sum = firstHalf + secondHalf;
+  return sum > 0 ? firstHalf / sum : 0.45;
+}
+
+export async function POST(req: NextRequest) {
   try {
-    const res = await fetch(`https://v3.football.api-sports.io${path}`, {
-      headers: { "x-apisports-key": apiKey },
-      cache: "no-store",
-    });
-
-    if (!res.ok) {
-      return { ok: false, data: null, detail: `HTTP ${res.status}` };
-    }
-
-    const payload = (await res.json()) as {
-      response?: T;
-      errors?: Record<string, string> | string[];
-    };
-
-    const hasErrors = Array.isArray(payload.errors)
-      ? payload.errors.length > 0
-      : Boolean(payload.errors && Object.keys(payload.errors).length > 0);
-
-    if (hasErrors) {
-      return { ok: false, data: null, detail: "Provider returned errors" };
-    }
-
-    return { ok: true, data: payload.response ?? null };
-  } catch {
-    return { ok: false, data: null, detail: "Network error contacting API-Football" };
-  }
-}
-
-async function findTeamId(name: string, apiKey: string): Promise<number> {
-  const res = await apiFootballFetch<Array<{ team?: { id?: number } }>>(
-    `/teams?search=${encodeURIComponent(name)}`,
-    apiKey
-  );
-  const id = res.data?.[0]?.team?.id;
-  return typeof id === "number" ? id : 0;
-}
-
-async function loadTeamFixtures(
-  teamId: number,
-  season: number,
-  apiKey: string
-): Promise<{ samples: FixtureSample[]; detail?: string }> {
-  if (!teamId) {
-    return { samples: [], detail: "Team ID not found" };
-  }
-
-  for (const yr of [season, season - 1]) {
-    const res = await apiFootballFetch<
-      Array<{
-        fixture?: { status?: { short?: string } };
-        league?: { name?: string };
-        teams?: { home?: { id?: number }; away?: { id?: number } };
-        goals?: { home?: number | null; away?: number | null };
-      }>
-    >(`/fixtures?team=${teamId}&season=${yr}&last=10`, apiKey);
-
-    const finished = (res.data ?? [])
-      .filter(
-        (f) =>
-          ["FT", "AET", "PEN"].includes(f.fixture?.status?.short ?? "") &&
-          typeof f.goals?.home === "number" &&
-          typeof f.goals?.away === "number"
-      )
-      .map((f) => {
-        const isHome = f.teams?.home?.id === teamId;
-        const homeGoals = f.goals?.home ?? 0;
-        const awayGoals = f.goals?.away ?? 0;
-        return {
-          competition: f.league?.name ?? "Unknown Competition",
-          scored: isHome ? homeGoals : awayGoals,
-          conceded: isHome ? awayGoals : homeGoals,
-        };
-      });
-
-    if (finished.length > 0) {
-      return { samples: finished };
-    }
-  }
-
-  return { samples: [], detail: "No finished fixtures in current or prior season" };
-}
-
-export async function POST(req: Request) {
-  try {
-    const body = (await req.json()) as AnalyzeRequest;
-    const homeTeam = String(body.homeTeam ?? "").trim();
-    const awayTeam = String(body.awayTeam ?? "").trim();
-    const season = Number(body.season ?? 2026) || 2026;
-
-    if (!homeTeam || !awayTeam) {
+    const apiKey = process.env.APISPORTS_KEY;
+    if (!apiKey) {
       return NextResponse.json(
-        { error: "Both homeTeam and awayTeam are required." },
-        { status: 400 }
+        { error: "Missing APISPORTS_KEY environment variable in Vercel." },
+        { status: 500 }
       );
     }
 
-    const apiKey = getApiFootballKey();
-    const [homeId, awayId] = await Promise.all([
-      findTeamId(homeTeam, apiKey),
-      findTeamId(awayTeam, apiKey),
+    const body = await req.json();
+    const homeTeam = String(body.homeTeam || "").trim();
+    const awayTeam = String(body.awayTeam || "").trim();
+    const season = Number(body.season) || new Date().getFullYear();
+
+    if (!homeTeam || !awayTeam) {
+      return NextResponse.json({ error: "Provide both homeTeam and awayTeam." }, { status: 400 });
+    }
+
+    const [homeSearch, awaySearch] = await Promise.all([
+      apiGet(`/teams?search=${encodeURIComponent(homeTeam)}`, apiKey),
+      apiGet(`/teams?search=${encodeURIComponent(awayTeam)}`, apiKey),
     ]);
 
-    const [homeFixtures, awayFixtures] = await Promise.all([
-      loadTeamFixtures(homeId, season, apiKey),
-      loadTeamFixtures(awayId, season, apiKey),
+    const hItem = homeSearch.response?.[0];
+    const aItem = awaySearch.response?.[0];
+    if (!hItem || !aItem) {
+      return NextResponse.json(
+        { error: "One or both teams were not found in API-Football." },
+        { status: 404 }
+      );
+    }
+
+    const hId: number = hItem.team.id;
+    const aId: number = aItem.team.id;
+
+    // Resolve active league ID for the home team
+    const leagueData = await apiGet(`/leagues?team=${hId}&season=${season}`, apiKey);
+    const leagueId: number | undefined = leagueData.response?.[0]?.league?.id;
+
+    if (!leagueId) {
+      return NextResponse.json(
+        { error: `No active league found for ${hItem.team.name} in season ${season}.` },
+        { status: 404 }
+      );
+    }
+
+    const [hStatsRaw, aStatsRaw, h2hRaw, hInjRaw, aInjRaw] = await Promise.all([
+      apiGet(`/teams/statistics?team=${hId}&league=${leagueId}&season=${season}`, apiKey),
+      apiGet(`/teams/statistics?team=${aId}&league=${leagueId}&season=${season}`, apiKey),
+      apiGet(`/fixtures/headtohead?h2h=${hId}-${aId}&last=10`, apiKey),
+      apiGet(`/injuries?team=${hId}&season=${season}`, apiKey),
+      apiGet(`/injuries?team=${aId}&season=${season}`, apiKey),
     ]);
 
-    const homeAvgScored =
-      homeFixtures.samples.length > 0
-        ? homeFixtures.samples.reduce((s, x) => s + x.scored, 0) / homeFixtures.samples.length
-        : 1.35;
-    const homeAvgConceded =
-      homeFixtures.samples.length > 0
-        ? homeFixtures.samples.reduce((s, x) => s + x.conceded, 0) / homeFixtures.samples.length
-        : 1.25;
-    const awayAvgScored =
-      awayFixtures.samples.length > 0
-        ? awayFixtures.samples.reduce((s, x) => s + x.scored, 0) / awayFixtures.samples.length
-        : 1.15;
-    const awayAvgConceded =
-      awayFixtures.samples.length > 0
-        ? awayFixtures.samples.reduce((s, x) => s + x.conceded, 0) / awayFixtures.samples.length
-        : 1.35;
+    const hStats = hStatsRaw.response;
+    const aStats = aStatsRaw.response;
 
-    const sampledFixtures = homeFixtures.samples.length + awayFixtures.samples.length;
-    const competition =
-      homeFixtures.samples[0]?.competition ??
-      awayFixtures.samples[0]?.competition ??
-      "Baseline Fallback";
+    const homeGfAvg = Number(hStats?.goals?.for?.average?.home || hStats?.goals?.for?.average?.total || 1.35);
+    const homeGaAvg = Number(hStats?.goals?.against?.average?.home || hStats?.goals?.against?.average?.total || 1.25);
+    const awayGfAvg = Number(aStats?.goals?.for?.average?.away || aStats?.goals?.for?.average?.total || 1.15);
+    const awayGaAvg = Number(aStats?.goals?.against?.average?.away || aStats?.goals?.against?.average?.total || 1.35);
 
-    const lambdaHome = Number(
-      Math.max(0.35, Math.min(3.8, (homeAvgScored + awayAvgConceded) * 0.52)).toFixed(2)
-    );
-    const lambdaAway = Number(
-      Math.max(0.35, Math.min(3.8, (awayAvgScored + homeAvgConceded) * 0.48)).toFixed(2)
-    );
+    const home1hGoalShare = calcFirstHalfShare(hStats?.goals?.for?.minute);
+    const away1hGoalShare = calcFirstHalfShare(aStats?.goals?.for?.minute);
 
-    const markets = computeMarkets(lambdaHome, lambdaAway);
-    const warning =
-      sampledFixtures === 0
-        ? homeFixtures.detail || awayFixtures.detail || "Using baseline probabilities"
-        : null;
+    const hInjuriesCount = Array.isArray(hInjRaw.response) ? hInjRaw.response.length : 0;
+    const aInjuriesCount = Array.isArray(aInjRaw.response) ? aInjRaw.response.length : 0;
+
+    const homeMissingKeyWeight = Math.min(0.45, hInjuriesCount * 0.04);
+    const awayMissingKeyWeight = Math.min(0.45, aInjuriesCount * 0.04);
+
+    // H2H Home Win Rate
+    let h2hHomeWinRate: number | null = null;
+    const h2hList = Array.isArray(h2hRaw.response) ? h2hRaw.response : [];
+    if (h2hList.length > 0) {
+      let wins = 0;
+      for (const m of h2hList) {
+        if (m.teams?.home?.id === hId && m.teams?.home?.winner) wins++;
+        if (m.teams?.away?.id === hId && m.teams?.away?.winner) wins++;
+      }
+      h2hHomeWinRate = wins / h2hList.length;
+    }
+
+    const prediction = predictMatch({
+      homeGfAvg,
+      homeGaAvg,
+      awayGfAvg,
+      awayGaAvg,
+      home1hGoalShare,
+      away1hGoalShare,
+      homeMissingKeyWeight,
+      awayMissingKeyWeight,
+      coachPpgDiff: 0,
+      transferDeltaHome: 0,
+      precipMm: 0,
+      windKmh: 0,
+      refHomeBiasShrunk: 0,
+      h2hHomeWinRate,
+    });
 
     return NextResponse.json({
-      matchup: `${homeTeam} vs ${awayTeam}`,
-      competition,
-      season,
-      sampledFixtures,
-      lambdaHome,
-      lambdaAway,
-      homeWin: markets.oneXTwo.home,
-      draw: markets.oneXTwo.draw,
-      awayWin: markets.oneXTwo.away,
-      bttsYes: markets.btts.yes,
-      bttsNo: markets.btts.no,
-      ...markets,
-      warning,
+      matchup: {
+        home: hItem.team.name,
+        away: aItem.team.name,
+        venue: hItem.venue?.name || "Unknown venue",
+        surface: hItem.venue?.surface || "Unknown",
+        leagueId,
+        season,
+      },
+      prediction,
+      factors: {
+        homeGfAvg,
+        homeGaAvg,
+        awayGfAvg,
+        awayGaAvg,
+        home1hGoalShare: Number((home1hGoalShare * 100).toFixed(1)),
+        away1hGoalShare: Number((away1hGoalShare * 100).toFixed(1)),
+        homeInjuriesLogged: hInjuriesCount,
+        awayInjuriesLogged: aInjuriesCount,
+        h2hSample: h2hList.length,
+        h2hHomeWinRate: h2hHomeWinRate !== null ? Number((h2hHomeWinRate * 100).toFixed(1)) : null,
+      },
+      capturedAtUtc: new Date().toISOString(),
     });
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Failed to analyze matchup.";
+    const message = err instanceof Error ? err.message : "Unknown server error";
     return NextResponse.json({ error: message }, { status: 500 });
   }
 }
